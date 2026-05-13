@@ -1,0 +1,7 @@
+[MASTER]
+# Ignore pygame C-extension false positives
+extension-pkg-whitelist=pygame
+
+[MESSAGES CONTROL]
+# pygame members are defined in C extension, pylint cannot inspect them
+disable=no-member

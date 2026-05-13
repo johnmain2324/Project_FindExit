@@ -1,0 +1,6 @@
+pygame==2.6.1
+pygame-stubs==1.0.0
+networkx==3.3
+numpy==2.0.0
+opencv-python==4.10.0.84
+Pillow==10.4.0

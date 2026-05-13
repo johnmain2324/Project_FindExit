@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    {"id": [0, 0], "type": "start", "label": "Phòng 101"},
+    {"id": [0, 5], "type": "path", "label": "Hành lang A"},
+    {"id": [10, 5], "type": "path", "label": "Ngã rẽ"},
+    {"id": [19, 29], "type": "exit", "label": "Cửa thoát hiểm"}
+  ],
+  "edges": [
+    [[0, 0], [0, 5]],
+    [[0, 5], [10, 5]],
+    [[10, 5], [19, 29]]
+  ]
+}
