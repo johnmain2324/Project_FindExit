@@ -34,11 +34,14 @@ TOOL_SET_EXIT     = "set_exit"
 TOOL_DRAW_WALL    = "draw_wall"
 TOOL_SET_FIRE     = "set_fire"
 TOOL_ERASE        = "erase"
+TOOL_SET_SENSOR   = "set_sensor"
+TOOL_SPAWN_AGENT  = "spawn_agent"
 
 TOOLS_ORDER = [
     TOOL_SET_POSITION, TOOL_SET_EXIT,
     TOOL_DRAW_WALL,    TOOL_SET_FIRE,
-    TOOL_ERASE,
+    TOOL_ERASE,        TOOL_SET_SENSOR,
+    TOOL_SPAWN_AGENT,
 ]
 TOOL_LABELS = {
     TOOL_SET_POSITION: "Set User",
@@ -46,6 +49,8 @@ TOOL_LABELS = {
     TOOL_DRAW_WALL:    "Draw Wall",
     TOOL_SET_FIRE:     "Set Fire",
     TOOL_ERASE:        "Erase",
+    TOOL_SET_SENSOR:   "Sensor",
+    TOOL_SPAWN_AGENT:  "Agent",
 }
 TOOL_ICONS = {
     TOOL_SET_POSITION: "@",
@@ -53,6 +58,8 @@ TOOL_ICONS = {
     TOOL_DRAW_WALL:    "#",
     TOOL_SET_FIRE:     "F",
     TOOL_ERASE:        "X",
+    TOOL_SET_SENSOR:   "S",
+    TOOL_SPAWN_AGENT:  "A",
 }
 TOOL_ACCENT = {
     TOOL_SET_POSITION: C_BLUE,
@@ -60,6 +67,8 @@ TOOL_ACCENT = {
     TOOL_DRAW_WALL:    C_OBSTACLE,
     TOOL_SET_FIRE:     C_ORANGE,
     TOOL_ERASE:        (160, 80, 80),
+    TOOL_SET_SENSOR:   C_YELLOW,
+    TOOL_SPAWN_AGENT:  C_BLUE,
 }
 
 
@@ -166,6 +175,22 @@ class Dashboard:
         self._tick = 0
         self.tool_buttons: Dict[str, Button] = {}
         self._action_buttons: list = []
+
+        # Overlay toggle state
+        self.overlay_heatmap: bool = False
+        self.overlay_smoke: bool = False
+        self.overlay_fire: bool = True  # Fire animation on by default
+        self._overlay_buttons: Dict[str, Button] = {}
+
+        # Floor selector state
+        self.current_floor: int = 0
+        self.total_floors: int = 1
+        self._floor_btn_up: Optional[Button] = None
+        self._floor_btn_down: Optional[Button] = None
+
+        # Notification state
+        self._reroute_notification_timer: int = 0
+        self._no_safe_route_warning: bool = False
 
         # Font attributes – initialised in _build_fonts(), declared here for pylint
         self.font_title: pygame.font.Font = pygame.font.Font(None, 14)
@@ -277,6 +302,22 @@ class Dashboard:
         self.btn_reset    = Button(pygame.Rect(PAD, action_y + (action_h + GAP) * 4, avail_w, action_h), "RESET FLOOR",      "o", "reset",    C_TEXT_DIM)
         self._action_buttons = [self.btn_browse, self.btn_simulate, self.btn_save_map, self.btn_load_map, self.btn_reset]
 
+        # Overlay toggle buttons removed per user request
+        self._overlay_buttons = {}
+
+        # Floor selector buttons
+        floor_y = action_y + (action_h + GAP) * 5 + GAP
+        overlay_h = max(24, int(self.win_h * 0.034))
+        floor_btn_w = max(28, int(avail_w * 0.2))
+        self._floor_btn_up = Button(
+            pygame.Rect(PAD, floor_y, floor_btn_w, overlay_h),
+            "^", "^", "floor_up", C_NEON
+        )
+        self._floor_btn_down = Button(
+            pygame.Rect(PAD + floor_btn_w + GAP, floor_y, floor_btn_w, overlay_h),
+            "v", "v", "floor_down", C_NEON
+        )
+
     # ── Event handling ─────────────────────────────────────────────────────────
 
     def handle_event(self, event: pygame.event.Event) -> Optional[str]:
@@ -285,6 +326,12 @@ class Dashboard:
                 btn.update_hover(event.pos)
             for btn in self._action_buttons:
                 btn.update_hover(event.pos)
+            for btn in self._overlay_buttons.values():
+                btn.update_hover(event.pos)
+            if self._floor_btn_up:
+                self._floor_btn_up.update_hover(event.pos)
+            if self._floor_btn_down:
+                self._floor_btn_down.update_hover(event.pos)
 
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             for tid, btn in self.tool_buttons.items():
@@ -294,6 +341,18 @@ class Dashboard:
             for btn in self._action_buttons:
                 if btn.is_clicked(event):
                     return btn.btn_id
+            # Overlay toggles
+            for btn_id, btn in self._overlay_buttons.items():
+                if btn.is_clicked(event):
+                    self._toggle_overlay(btn_id)
+                    return btn_id
+            # Floor selector
+            if self._floor_btn_up and self._floor_btn_up.is_clicked(event):
+                self._change_floor(1)
+                return "floor_up"
+            if self._floor_btn_down and self._floor_btn_down.is_clicked(event):
+                self._change_floor(-1)
+                return "floor_down"
         return None
 
     def set_save_feedback(self, active: bool = True) -> None:
@@ -305,6 +364,38 @@ class Dashboard:
         self.active_tool = tool_id
         for tid, btn in self.tool_buttons.items():
             btn.active = (tid == tool_id)
+
+    def _toggle_overlay(self, btn_id: str) -> None:
+        """Toggle an overlay on/off."""
+        if btn_id == "toggle_heatmap":
+            self.overlay_heatmap = not self.overlay_heatmap
+            self._overlay_buttons[btn_id].active = self.overlay_heatmap
+        elif btn_id == "toggle_smoke":
+            self.overlay_smoke = not self.overlay_smoke
+            self._overlay_buttons[btn_id].active = self.overlay_smoke
+        elif btn_id == "toggle_fire":
+            self.overlay_fire = not self.overlay_fire
+            self._overlay_buttons[btn_id].active = self.overlay_fire
+
+    def _change_floor(self, direction: int) -> None:
+        """Change the active floor by direction (+1 up, -1 down)."""
+        new_floor = self.current_floor + direction
+        if 0 <= new_floor < self.total_floors:
+            self.current_floor = new_floor
+
+    def set_total_floors(self, count: int) -> None:
+        """Set the total number of floors available."""
+        self.total_floors = max(1, count)
+        if self.current_floor >= self.total_floors:
+            self.current_floor = self.total_floors - 1
+
+    def notify_reroute(self) -> None:
+        """Trigger a reroute notification (displayed for ~60 frames)."""
+        self._reroute_notification_timer = 60
+
+    def set_no_safe_route(self, active: bool = True) -> None:
+        """Set or clear the 'No Safe Route' warning."""
+        self._no_safe_route_warning = active
 
     # ── Drawing ────────────────────────────────────────────────────────────────
 
@@ -348,6 +439,24 @@ class Dashboard:
             btn.draw_action(surface, self.font_btn,
                             color=action_colors.get(btn.btn_id, C_NEON))
 
+        # Overlay toggle buttons
+        for btn in self._overlay_buttons.values():
+            btn.draw_action(surface, self.font_btn,
+                            color=btn.accent)
+
+        # Floor selector
+        if self.total_floors > 1 and self._floor_btn_up and self._floor_btn_down:
+            floor_y = self._floor_btn_up.rect.y
+            # Draw floor label
+            floor_label = self.font_small.render(
+                f"FLOOR {self.current_floor + 1}/{self.total_floors}",
+                True, C_NEON
+            )
+            label_x = self._floor_btn_down.rect.right + 8
+            surface.blit(floor_label, (label_x, floor_y + 4))
+            self._floor_btn_up.draw_action(surface, self.font_btn, C_NEON)
+            self._floor_btn_down.draw_action(surface, self.font_btn, C_NEON)
+
         # Hint text – only if there's room
         hint_y = self.win_h - 55
         if hint_y > self.btn_reset.rect.bottom + 5:
@@ -374,15 +483,38 @@ class Dashboard:
         simulated  = stats.get("simulated",  False)
         fire_count = stats.get("fire_count", 0)
 
+        # Extended stats (from simulation)
+        danger_level   = stats.get("danger_level", None)  # "Safe"/"Caution"/"Danger"/"Critical"
+        escape_time    = stats.get("escape_time", None)
+        agents_total   = stats.get("agents_total", 0)
+        agents_evac    = stats.get("agents_evacuated", 0)
+        agents_remain  = stats.get("agents_remaining", 0)
+        bottleneck_cnt = stats.get("bottleneck_count", 0)
+        fire_spread_pct = stats.get("fire_spread_pct", 0.0)
+        active_sensors = stats.get("active_sensors", 0)
+        total_walkable = stats.get("total_walkable", 0)
+
         dist_m = path_len * 1.5
         time_s = dist_m / 1.4 if dist_m > 0 else 0
 
-        if fire_count == 0:
-            risk_label, risk_color = "Safe",    C_SAFE_GREEN
-        elif fire_count < 3:
-            risk_label, risk_color = "Caution", C_YELLOW
+        # Determine risk label/color from danger_level or fire_count
+        if danger_level:
+            risk_label = danger_level
+            if danger_level == "Safe":
+                risk_color = C_SAFE_GREEN
+            elif danger_level == "Caution":
+                risk_color = C_YELLOW
+            elif danger_level == "Danger":
+                risk_color = C_RED
+            else:  # Critical
+                risk_color = (180, 0, 180)
         else:
-            risk_label, risk_color = "Danger",  C_RED
+            if fire_count == 0:
+                risk_label, risk_color = "Safe",    C_SAFE_GREEN
+            elif fire_count < 3:
+                risk_label, risk_color = "Caution", C_YELLOW
+            else:
+                risk_label, risk_color = "Danger",  C_RED
 
         ix = rx + PAD
         iw = rw - PAD * 2
@@ -402,6 +534,24 @@ class Dashboard:
         surface.blit(rl, (ix + 8, cy + (badge_h - rl.get_height()) // 2))
         cy += badge_h + 8
 
+        # Reroute notification
+        if self._reroute_notification_timer > 0:
+            self._reroute_notification_timer -= 1
+            notif_color = C_YELLOW
+            notif_text = self.font_small.render("! PATH RECALCULATED", True, notif_color)
+            surface.blit(notif_text, (ix, cy))
+            cy += notif_text.get_height() + 4
+
+        # No Safe Route warning
+        if self._no_safe_route_warning:
+            warn_color = C_RED
+            warn_rect = pygame.Rect(ix, cy, iw, badge_h)
+            pygame.draw.rect(surface, (40, 0, 0), warn_rect, border_radius=4)
+            pygame.draw.rect(surface, warn_color, warn_rect, 2, border_radius=4)
+            warn_text = self.font_body.render("! NO SAFE ROUTE", True, warn_color)
+            surface.blit(warn_text, (ix + 8, cy + (badge_h - warn_text.get_height()) // 2))
+            cy += badge_h + 8
+
         # Status
         cy = self._section_hdr(surface, "STATUS", cy, x=ix)
         cy += 5
@@ -418,15 +568,44 @@ class Dashboard:
         cy += self.font_small.get_height() + 6
 
         cy = self._mini_label(surface, "EST. TIME", ix, cy)
-        tv = self.font_value.render(f"{time_s:.0f}", True, C_NEON)
+        # Use simulation escape time if available, otherwise estimate from path
+        display_time = escape_time if escape_time is not None else time_s
+        tv = self.font_value.render(f"{display_time:.0f}", True, C_NEON)
         surface.blit(tv, (ix, cy))
         surface.blit(self.font_small.render(" sec", True, C_TEXT_DIM),
                      (ix + tv.get_width(),
                       cy + tv.get_height() - self.font_small.get_height()))
         cy += tv.get_height() + 1
-        walk = f"{time_s/60:.1f} min walk" if time_s > 0 else "—"
+        walk = f"{display_time/60:.1f} min walk" if display_time > 0 else "—"
         surface.blit(self.font_small.render(walk, True, C_TEXT_DIM), (ix, cy))
         cy += self.font_small.get_height() + 8
+
+        self._divider(surface, ix, cy, iw); cy += 8
+
+        # Agent Statistics (Task 19.5)
+        if agents_total > 0:
+            cy = self._section_hdr(surface, "AGENTS", cy, x=ix)
+            cy += 5
+            for lbl, val in [
+                ("Total",       str(agents_total)),
+                ("Evacuated",   str(agents_evac)),
+                ("Remaining",   str(agents_remain)),
+                ("Bottlenecks", str(bottleneck_cnt)),
+            ]:
+                cy = self._kv_row(surface, lbl, val, ix, iw, cy)
+            cy += 6
+            self._divider(surface, ix, cy, iw); cy += 8
+
+        # Fire & Sensors
+        cy = self._section_hdr(surface, "ENVIRONMENT", cy, x=ix)
+        cy += 5
+        fire_pct_str = f"{fire_spread_pct:.1f}%" if fire_spread_pct > 0 else f"{fire_count} cells"
+        for lbl, val in [
+            ("Fire Spread",    fire_pct_str),
+            ("Active Sensors", str(active_sensors)),
+        ]:
+            cy = self._kv_row(surface, lbl, val, ix, iw, cy)
+        cy += 6
 
         self._divider(surface, ix, cy, iw); cy += 8
 

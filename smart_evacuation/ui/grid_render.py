@@ -111,9 +111,100 @@ class GridRender:
                     self._draw_obstacle(surface, r, c)
                 elif state == 3:
                     self._draw_fire(surface, r, c, tick)
+                elif state == 4:
+                    self._draw_stairwell(surface, r, c)
 
         self._draw_exit( surface, exit_pos[0],  exit_pos[1],  tick)
         self._draw_start(surface, start_pos[0], start_pos[1], tick)
+
+    def draw_overlays(self, surface: pygame.Surface,
+                      risk_grid=None,
+                      smoke_density=None,
+                      heat_grid=None,
+                      fire_mask=None,
+                      agents=None,
+                      stairwells: Optional[List[Tuple[int, int]]] = None,
+                      sensor_positions=None,
+                      show_heatmap: bool = False,
+                      show_smoke: bool = False,
+                      show_fire: bool = True,
+                      tick: int = 0) -> None:
+        """Draw overlay layers on top of the base grid.
+
+        Integrates with the overlays module for heatmap, smoke, fire animation,
+        agent markers, stairwell markers, and sensor markers.
+
+        Parameters
+        ----------
+        surface : pygame.Surface
+            Target surface to draw on.
+        risk_grid : np.ndarray or None
+            Risk scores for heatmap overlay.
+        smoke_density : np.ndarray or None
+            Smoke density for smoke overlay.
+        heat_grid : np.ndarray or None
+            Heat values for enhanced fire overlay.
+        fire_mask : np.ndarray or None
+            Boolean mask of fire cells.
+        agents : list or None
+            List of Agent objects to draw.
+        stairwells : list or None
+            List of (row, col) stairwell positions.
+        sensor_positions : list or None
+            List of (row, col, sensor_type, triggered) tuples.
+        show_heatmap : bool
+            Whether to render the heatmap overlay.
+        show_smoke : bool
+            Whether to render the smoke overlay.
+        show_fire : bool
+            Whether to render the enhanced fire overlay.
+        tick : int
+            Animation tick counter.
+        """
+        from smart_evacuation.ui.overlays import (
+            render_heatmap_overlay,
+            render_smoke_overlay,
+            render_fire_overlay,
+            draw_agent_markers,
+            draw_stairwell_marker,
+            draw_sensor_marker,
+        )
+
+        # Heatmap overlay
+        if show_heatmap and risk_grid is not None:
+            heatmap_surf = render_heatmap_overlay(
+                risk_grid, self.cs, self.offset_x, self.offset_y, alpha=80
+            )
+            surface.blit(heatmap_surf, (self.offset_x, self.offset_y))
+
+        # Smoke overlay
+        if show_smoke and smoke_density is not None:
+            smoke_surf = render_smoke_overlay(smoke_density, self.cs)
+            surface.blit(smoke_surf, (self.offset_x, self.offset_y))
+
+        # Enhanced fire overlay
+        if show_fire and heat_grid is not None and fire_mask is not None:
+            fire_surf = render_fire_overlay(heat_grid, fire_mask, self.cs, tick)
+            surface.blit(fire_surf, (self.offset_x, self.offset_y))
+
+        # Stairwell markers
+        if stairwells:
+            for r, c in stairwells:
+                draw_stairwell_marker(surface, r, c, self.cs,
+                                      self.offset_x, self.offset_y)
+
+        # Sensor markers
+        if sensor_positions:
+            for item in sensor_positions:
+                r, c = item[0], item[1]
+                triggered = item[3] if len(item) > 3 else False
+                draw_sensor_marker(surface, r, c, self.cs,
+                                   self.offset_x, self.offset_y, triggered)
+
+        # Agent markers (drawn last so they're on top)
+        if agents:
+            draw_agent_markers(surface, agents, self.cs,
+                               self.offset_x, self.offset_y)
 
     def draw_smooth_path(self, surface: pygame.Surface,
                          path: List[Tuple[int, int]],
@@ -153,6 +244,22 @@ class GridRender:
 
     def _draw_obstacle(self, surface: pygame.Surface, r: int, c: int) -> None:
         pygame.draw.rect(surface, C_OBSTACLE, self._cell_rect(r, c))
+
+    def _draw_stairwell(self, surface: pygame.Surface, r: int, c: int) -> None:
+        """Draw a stairwell cell with a distinct purple marker."""
+        rect = self._cell_rect(r, c)
+        pygame.draw.rect(surface, (40, 25, 60), rect)
+        # Triangle indicator
+        pad = max(2, self.cs // 6)
+        x = self.offset_x + c * self.cs
+        y = self.offset_y + r * self.cs
+        points = [
+            (x + self.cs // 2, y + pad),
+            (x + pad, y + self.cs - pad),
+            (x + self.cs - pad, y + self.cs - pad),
+        ]
+        pygame.draw.polygon(surface, (180, 120, 255), points)
+        pygame.draw.polygon(surface, (220, 180, 255), points, 1)
 
     def _draw_fire(self, surface: pygame.Surface,
                    r: int, c: int, tick: int) -> None:

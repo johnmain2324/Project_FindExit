@@ -24,8 +24,11 @@ import tkinter.ttk as tkttk
 
 import pygame
 
+import numpy as np
+
 # sys.path manipulation must come before local imports
 sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 # pylint: disable=wrong-import-position  # local imports require sys.path setup above
 from engine.graph_manager import GraphManager       # noqa: E402
@@ -35,11 +38,19 @@ from ui.dashboard import (                          # noqa: E402
     Dashboard,
     TOOL_SET_POSITION, TOOL_SET_EXIT,
     TOOL_DRAW_WALL, TOOL_SET_FIRE, TOOL_ERASE,
+    TOOL_SET_SENSOR, TOOL_SPAWN_AGENT,
 )
+from core.config import SimulationConfig            # noqa: E402
+from core.building import BuildingManager           # noqa: E402
+from sensors.sensor_system import SensorSystem, SensorType  # noqa: E402
+from agents.agent_manager import AgentManager       # noqa: E402
+from pathfinding.pathfinder import Pathfinder       # noqa: E402
+from risk.risk_map import RiskMapSystem             # noqa: E402
+from vision.gemini_scanner import scan_blueprint_with_gemini  # noqa: E402
 # pylint: enable=wrong-import-position
 
 # ── Fixed constants ────────────────────────────────────────────────────────────
-ROWS, COLS = 25, 40          # grid dimensions (more, smaller cells)
+ROWS, COLS = 50, 80          # grid dimensions (smaller cells for detailed blueprints)
 TOP_H = 30                   # top bar height (px) – never changes
 DEFAULT_ALGO = "A*"          # "A*" | "Dijkstra" | "BFS"
 MIN_WIN_W = 700
@@ -230,14 +241,29 @@ def show_map_list_dialog(maps_dir: str) -> "str | None":
 def load_blueprint(path: str, engine: GraphManager,
                    processor: ImageProcessor,
                    grid_w: int, grid_h: int) -> "pygame.Surface | None":
-    """Scan blueprint → update engine, return scaled overlay surface."""
-    matrix = processor.scan_blueprint(path)
+    """Scan blueprint → update engine, return scaled overlay surface.
+
+    Tries Gemini AI first for intelligent wall detection, falls back to
+    OpenCV-based processing if Gemini fails.
+    """
+    matrix = None
+
+    # Try Gemini AI scanner first (understands room labels, doors, etc.)
+    print("[main] Analyzing blueprint with Gemini AI...")
+    matrix = scan_blueprint_with_gemini(path, rows=ROWS, cols=COLS)
+
+    # Fall back to OpenCV if Gemini fails
+    if matrix is None:
+        print("[main] Gemini unavailable, falling back to OpenCV scanner...")
+        matrix = processor.scan_blueprint(path)
+
     if matrix is not None:
         for r in range(ROWS):
             for c in range(COLS):
                 if matrix[r, c] == 1:
                     engine.add_obstacle(r, c)
-        print(f"[main] Blueprint scanned: {path}")
+        wall_count = int(matrix.sum()) if hasattr(matrix, 'sum') else 0
+        print(f"[main] Blueprint scanned: {path} ({wall_count} walls detected)")
     else:
         print(f"[main] Could not scan: {path}")
 
@@ -397,7 +423,27 @@ def main():
     save_notification_text = ""
     save_feedback_timer = 0
 
-    # Auto-load most recent saved map on startup
+    # ── Simulation subsystems (Tasks 21.2, 21.3, 21.4) ───────────────
+    sim_config = SimulationConfig()
+
+    # Validate configuration at startup and log any out-of-range warnings
+    config_warnings = sim_config.validate()
+    for warning in config_warnings:
+        print(f"[config] WARNING: {warning}")
+
+    sensor_system = SensorSystem(sim_config)
+    agent_manager = AgentManager(sim_config)
+    agent_manager.initialize(ROWS, COLS)
+    pathfinder = Pathfinder(engine, sim_config)
+    risk_map = RiskMapSystem(sim_config)
+    building_manager = BuildingManager(sim_config)
+
+    # Add initial floor to building manager
+    initial_grid = np.zeros((ROWS, COLS), dtype=np.int8)
+    building_manager.add_floor(level=0, grid=initial_grid)
+    ui.set_total_floors(building_manager.floor_count)
+
+    # Auto-load most recent saved map on startup (only if grid size matches)
     if os.path.exists(MAPS_DIR):
         map_files = [f for f in os.listdir(MAPS_DIR) if f.endswith('.json')]
         if map_files:
@@ -405,18 +451,23 @@ def main():
                 key=lambda f: os.path.getmtime(os.path.join(MAPS_DIR, f)),
                 reverse=True,
             )
-            latest_map = os.path.join(MAPS_DIR, map_files[0])
-            loaded_data = engine.load_map(latest_map)
-            start_pos, exit_pos, algorithm, fire_count, current_path = (
-                load_map_into_engine(
-                    engine, loaded_data, start_pos, exit_pos, algorithm, fire_count
-                )
-            )
-            print(f"[main] Auto-loaded: {latest_map}")
-
-    if os.path.exists(DEFAULT_IMG):
-        bg_img = load_blueprint(DEFAULT_IMG, engine, processor, renderer.grid_w, renderer.grid_h)
-        bg_raw_path = DEFAULT_IMG
+            # Find first map that matches current grid size
+            for map_file in map_files:
+                map_path = os.path.join(MAPS_DIR, map_file)
+                try:
+                    with open(map_path, 'r', encoding='utf-8') as f:
+                        meta = json.load(f).get('meta', {})
+                    if meta.get('rows', 0) == ROWS and meta.get('cols', 0) == COLS:
+                        loaded_data = engine.load_map(map_path)
+                        start_pos, exit_pos, algorithm, fire_count, current_path = (
+                            load_map_into_engine(
+                                engine, loaded_data, start_pos, exit_pos, algorithm, fire_count
+                            )
+                        )
+                        print(f"[main] Auto-loaded: {map_path}")
+                        break
+                except (json.JSONDecodeError, OSError):
+                    continue
 
     if not current_path:
         current_path = recalc(engine, start_pos, exit_pos, algorithm)
@@ -494,6 +545,24 @@ def main():
                     )
                 current_path = recalc(engine, start_pos, exit_pos, algorithm)
 
+            elif action == "floor_up":
+                # Switch to next floor up via BuildingManager
+                levels = building_manager.get_floor_levels()
+                current_level = building_manager.active_floor_level
+                idx = levels.index(current_level) if current_level in levels else 0
+                if idx < len(levels) - 1:
+                    building_manager.set_active_floor(levels[idx + 1])
+                    ui.current_floor = levels.index(levels[idx + 1])
+
+            elif action == "floor_down":
+                # Switch to previous floor down via BuildingManager
+                levels = building_manager.get_floor_levels()
+                current_level = building_manager.active_floor_level
+                idx = levels.index(current_level) if current_level in levels else 0
+                if idx > 0:
+                    building_manager.set_active_floor(levels[idx - 1])
+                    ui.current_floor = levels.index(levels[idx - 1])
+
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 cell = renderer.pixel_to_cell(*event.pos)
                 if cell:
@@ -501,6 +570,8 @@ def main():
                     start_pos, exit_pos, fire_count, current_path = apply_tool(
                         cell, ui.active_tool, engine,
                         start_pos, exit_pos, fire_count, algorithm,
+                        sensor_system=sensor_system,
+                        agent_manager=agent_manager,
                     )
 
             if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -512,6 +583,8 @@ def main():
                     start_pos, exit_pos, fire_count, current_path = apply_tool(
                         cell, ui.active_tool, engine,
                         start_pos, exit_pos, fire_count, algorithm,
+                        sensor_system=sensor_system,
+                        agent_manager=agent_manager,
                     )
 
         # ── Update timers ─────────────────────────────────────────────
@@ -535,12 +608,41 @@ def main():
             renderer.draw_smooth_path(screen, current_path, tick)
         renderer.draw_header(screen, label=f"FLOOR 1 // GRID {COLS}×{ROWS}")
 
+        # Update risk map for dashboard stats (uses pathfinder indirectly via reroute check)
+        if simulated and fire_count > 0:
+            fire_mask = np.zeros((ROWS, COLS), dtype=bool)
+            smoke_density = np.zeros((ROWS, COLS), dtype=np.float32)
+            temperature_grid = np.full((ROWS, COLS), 20.0, dtype=np.float32)
+            heat_grid = np.zeros((ROWS, COLS), dtype=np.float32)
+            # Build fire mask from engine matrix
+            for r in range(ROWS):
+                for c in range(COLS):
+                    if engine.get_state(r, c) == 3:
+                        fire_mask[r, c] = True
+                        heat_grid[r, c] = 0.5
+            risk_map.update(fire_mask, heat_grid, smoke_density, temperature_grid)
+            danger_level = risk_map.get_danger_level()
+            # Check if current path needs reroute
+            if current_path:
+                risk_grid = risk_map.get_risk_grid()
+                if pathfinder.check_reroute(current_path, risk_grid):
+                    ui.notify_reroute()
+        else:
+            danger_level = None
+
+        agent_stats = agent_manager.get_stats()
         ui.draw(screen, {
             "path_len": len(current_path),
             "algorithm": algorithm,
             "start_pos": start_pos,
             "simulated": simulated,
             "fire_count": fire_count,
+            "danger_level": danger_level,
+            "active_sensors": sensor_system.get_active_count(),
+            "agents_total": agent_stats.total,
+            "agents_evacuated": agent_stats.evacuated,
+            "agents_remaining": agent_stats.remaining,
+            "bottleneck_count": agent_stats.bottleneck_count,
         })
 
         draw_top_bar(screen, win_w, tick)
@@ -581,7 +683,8 @@ def _draw_save_notification(screen: pygame.Surface, win_w: int, win_h: int,
 
 # ── Tool logic ─────────────────────────────────────────────────────────────────
 
-def apply_tool(cell, tool, engine, start_pos, exit_pos, fire_count, algorithm):
+def apply_tool(cell, tool, engine, start_pos, exit_pos, fire_count, algorithm,
+               sensor_system=None, agent_manager=None):
     """Apply the active drawing tool to the given grid cell and return updated state."""
     r, c = cell
 
@@ -602,7 +705,25 @@ def apply_tool(cell, tool, engine, start_pos, exit_pos, fire_count, algorithm):
     elif tool == TOOL_ERASE:
         if engine.get_state(r, c) == 3:
             fire_count = max(0, fire_count - 1)
+        # Also remove sensor if present
+        if sensor_system is not None:
+            sensor_system.remove_sensor(r, c)
         engine.erase_cell(r, c)
+    elif tool == TOOL_SET_SENSOR:
+        if (r, c) != start_pos and (r, c) != exit_pos:
+            if sensor_system is not None:
+                # Toggle: if sensor exists at this cell, remove it; otherwise add smoke sensor
+                positions = sensor_system.get_sensor_positions()
+                existing = [(sr, sc) for sr, sc, _st, _tr in positions if sr == r and sc == c]
+                if existing:
+                    sensor_system.remove_sensor(r, c)
+                else:
+                    sensor_system.add_sensor(SensorType.SMOKE, r, c)
+    elif tool == TOOL_SPAWN_AGENT:
+        if (r, c) != start_pos and (r, c) != exit_pos:
+            if agent_manager is not None:
+                # Spawn a single agent at the clicked position
+                agent_manager.spawn_agents([(r, c)])
 
     return start_pos, exit_pos, fire_count, recalc(engine, start_pos, exit_pos, algorithm)
 

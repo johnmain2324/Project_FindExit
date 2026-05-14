@@ -31,3 +31,6 @@ Thumbs.db
 *.png
 *.bmp
 *.tiff
+
+# Environment variables (API keys)
+.env
